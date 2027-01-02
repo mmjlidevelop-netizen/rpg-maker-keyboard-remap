@@ -43,7 +43,43 @@
  * @param EnableKeyConfig
  * @parent ---Key Config---
  * @text Enable Key Config
- * @desc Enable the visual keyboard remapper module (Input.keyMapper + Raw DOM remap + WASD preset).
+ * @desc Enable the visual keyboard remapper module (Input.keyMapper + Raw DOM remap + WASD preset + custom FF_Key fast-forward).
+ * @type boolean
+ * @default true
+ *
+ * @param KC_DefaultFFKeyCode
+ * @parent ---Key Config---
+ * @text Default Fast-Forward KeyCode
+ * @desc Optional default KeyCode bound to FF_Key (0 = unbound by default; e.g. 67 = C, 70 = F). Can always be bound in-game via F7.
+ * @type number
+ * @min 0
+ * @max 255
+ * @default 0
+ *
+ * @param KC_DefaultFFSpeed
+ * @parent ---Key Config---
+ * @text Default Fast-Forward Speed
+ * @desc Default game speed multiplier while holding FF_Key (e.g. 2 = 2x, 3 = 3x, 1.5 = 1.5x).
+ * @type number
+ * @decimals 2
+ * @min 1
+ * @max 10
+ * @default 3
+ *
+ * @param KC_MaxFFSpeed
+ * @parent ---Key Config---
+ * @text Max Fast-Forward Speed
+ * @desc Maximum allowed speed multiplier configurable by the player (default: 10).
+ * @type number
+ * @decimals 2
+ * @min 2
+ * @max 20
+ * @default 10
+ *
+ * @param KC_FFShowIndicator
+ * @parent ---Key Config---
+ * @text Show Fast-Forward Indicator
+ * @desc Show a subtle corner badge (e.g. ⏩ 3x) while holding FF_Key.
  * @type boolean
  * @default true
  *
@@ -292,6 +328,7 @@
 
     var TAB_KEYCODE = 9;
     var ESC_KEYCODE = 27;
+    var FF_ACTION_NAME = "FF_Key";
 
     //=========================================================================
     // 1. Shared Utilities & Parameter Parsing (Strict ES5)
@@ -440,6 +477,12 @@
     var ENABLE_BACKLOG = parseBoolParam(rawParams["EnableBacklog"], true);
     var ENABLE_CAMERA = parseBoolParam(rawParams["EnableCameraOffset"], true);
     var ENABLE_SAVESLOTS = parseBoolParam(rawParams["EnableSaveSlots"], true);
+
+    // Key Config / Fast-Forward params
+    var KC_DEFAULT_FF_KEYCODE = parseIntParam(rawParams["KC_DefaultFFKeyCode"], 0, 0, 255);
+    var KC_MAX_FF_SPEED = roundTo(clamp(parseNumberParam(rawParams["KC_MaxFFSpeed"], 10), 2, 20), 2);
+    var KC_DEFAULT_FF_SPEED = roundTo(clamp(parseNumberParam(rawParams["KC_DefaultFFSpeed"], 3), 1, KC_MAX_FF_SPEED), 2);
+    var KC_FF_SHOW_INDICATOR = parseBoolParam(rawParams["KC_FFShowIndicator"], true);
 
     // BackLog params
     var BL_HOLD_TAB_ENABLED = parseBoolParam(rawParams["BL_HoldTabEnabled"], true);
@@ -671,6 +714,7 @@
     var unifiedStore = {
         version: 1,
         keyConfig: null,
+        fastForward: null,
         cameraOffset: null,
         saveSlots: null
     };
@@ -678,7 +722,7 @@
 
     function writeUnifiedStore() {
         try {
-            var hasAny = !!(unifiedStore.keyConfig || unifiedStore.cameraOffset || unifiedStore.saveSlots);
+            var hasAny = !!(unifiedStore.keyConfig || unifiedStore.fastForward || unifiedStore.cameraOffset || unifiedStore.saveSlots);
             var filePath = getConfigFilePath();
             if (!hasAny) {
                 if (filePath) {
@@ -694,6 +738,7 @@
 
             var payload = { version: 1 };
             if (unifiedStore.keyConfig) payload.keyConfig = unifiedStore.keyConfig;
+            if (unifiedStore.fastForward) payload.fastForward = unifiedStore.fastForward;
             if (unifiedStore.cameraOffset) payload.cameraOffset = unifiedStore.cameraOffset;
             if (unifiedStore.saveSlots) payload.saveSlots = unifiedStore.saveSlots;
 
@@ -718,6 +763,7 @@
         var existing = readRawJsonStore(CONFIG_FILENAME, STORAGE_PREFIX);
         if (existing) {
             unifiedStore.keyConfig = (existing.keyConfig && typeof existing.keyConfig === "object") ? existing.keyConfig : null;
+            unifiedStore.fastForward = (existing.fastForward && typeof existing.fastForward === "object") ? existing.fastForward : null;
             unifiedStore.cameraOffset = (existing.cameraOffset && typeof existing.cameraOffset === "object") ? existing.cameraOffset : null;
             unifiedStore.saveSlots = (existing.saveSlots && typeof existing.saveSlots === "object") ? existing.saveSlots : null;
             return true;
@@ -861,7 +907,8 @@
         pageup: "Page Up / Prev (上一頁)",
         pagedown: "Page Down / Next (下一頁)",
         menu: "Menu (選單)",
-        debug: "Debug (除錯)"
+        debug: "Debug (除錯)",
+        FF_Key: "Fast-Forward Key (自訂快進鍵 — 長按無視事件/轉場條件加速)"
     };
 
     var kcDefaultKeyMapper = {};
@@ -872,6 +919,144 @@
     var kcSubTab = "actions"; // "actions" | "raw"
     var kcCaptureState = null; // { mode: "addActionKey", action } | { mode: "rawFrom" } | { mode: "rawTo", fromCode }
     var kcSyntheticDepth = 0;
+
+    // Fast-Forward (FF_Key) state
+    var ffSpeed = KC_DEFAULT_FF_SPEED;
+    var ffShowIndicator = KC_FF_SHOW_INDICATOR;
+    var ffAccumulator = 0;
+    var ffInTick = false;
+    var ffActive = false;
+    var ffBadgeEl = null;
+    var ffBadgeShown = false;
+    var ffBadgeLastText = "";
+
+    function ffFormatSpeed(val) {
+        var r = roundTo(val, 2);
+        return String(r) + "x";
+    }
+
+    function ffSaveConfig() {
+        return saveStoreSection("fastForward", {
+            speed: ffSpeed,
+            showIndicator: !!ffShowIndicator
+        });
+    }
+
+    function ffLoadFromStore() {
+        var data = unifiedStore.fastForward;
+        if (!data || typeof data !== "object") return false;
+        if (typeof data.speed === "number" && !isNaN(data.speed)) {
+            ffSpeed = roundTo(clamp(data.speed, 1, KC_MAX_FF_SPEED), 2);
+        }
+        if (typeof data.showIndicator === "boolean") {
+            ffShowIndicator = data.showIndicator;
+        }
+        return true;
+    }
+
+    function ffResetConfig() {
+        ffSpeed = KC_DEFAULT_FF_SPEED;
+        ffShowIndicator = KC_FF_SHOW_INDICATOR;
+        clearStoreSection("fastForward");
+        if (ffSpeed <= 1) {
+            ffStopImmediate();
+        } else if (ffActive) {
+            ffUpdateBadge(true);
+        }
+    }
+
+    function ffSetSpeed(newVal, silent) {
+        var num = Number(newVal);
+        if (isNaN(num)) return { changed: false, value: ffSpeed };
+        var clamped = roundTo(clamp(num, 1, KC_MAX_FF_SPEED), 2);
+        var changed = clamped !== ffSpeed;
+        ffSpeed = clamped;
+        if (ffSpeed <= 1) {
+            ffStopImmediate();
+        } else if (ffActive) {
+            ffUpdateBadge(true);
+        }
+        ffSaveConfig();
+        if (!silent && isToolboxOpen && activeTab === "keyconfig") {
+            kcRenderPane();
+        }
+        return { changed: changed, value: ffSpeed };
+    }
+
+    function ffSetShowIndicator(enabled) {
+        ffShowIndicator = !!enabled;
+        if (!ffShowIndicator) {
+            ffUpdateBadge(false);
+        } else if (ffActive) {
+            ffUpdateBadge(true);
+        }
+        ffSaveConfig();
+    }
+
+    function ffEnsureBadgeEl() {
+        if (ffBadgeEl) return ffBadgeEl;
+        if (typeof document === "undefined" || !document.body) return null;
+        injectStyles();
+        ffBadgeEl = createEl("div", "", "");
+        ffBadgeEl.id = "utb-ff-badge";
+        document.body.appendChild(ffBadgeEl);
+        return ffBadgeEl;
+    }
+
+    function ffUpdateBadge(show) {
+        var wantShow = !!(show && ffShowIndicator && ffSpeed > 1);
+        if (!wantShow) {
+            if (ffBadgeShown && ffBadgeEl) {
+                ffBadgeEl.className = "";
+            }
+            ffBadgeShown = false;
+            return;
+        }
+        var el = ffEnsureBadgeEl();
+        if (!el) return;
+        var text = "\u23E9 " + ffFormatSpeed(ffSpeed);
+        if (ffBadgeLastText !== text) {
+            el.textContent = text;
+            ffBadgeLastText = text;
+        }
+        if (!ffBadgeShown) {
+            el.className = "visible";
+            ffBadgeShown = true;
+        }
+    }
+
+    function ffStopImmediate() {
+        ffAccumulator = 0;
+        if (ffActive || ffBadgeShown) {
+            ffActive = false;
+            ffUpdateBadge(false);
+        }
+    }
+
+    function ffShouldAccelerate() {
+        if (!ENABLE_KEYCONFIG) return false;
+        if (ffSpeed <= 1) return false;
+        if (isToolboxOpen || coCalibrationActive) return false;
+        if (typeof Input === "undefined" || typeof Input.isPressed !== "function") return false;
+        if (!Input.isPressed(FF_ACTION_NAME)) return false;
+        if (typeof SceneManager === "undefined" || !SceneManager._scene) return false;
+        if (SceneManager._exiting) return false;
+        if (typeof Scene_Boot !== "undefined" && SceneManager._scene instanceof Scene_Boot) return false;
+        return true;
+    }
+
+    function kcEnsureFFAction(applyDefaultBinding) {
+        kcAddKnownAction(FF_ACTION_NAME);
+        if (applyDefaultBinding && KC_DEFAULT_FF_KEYCODE > 0) {
+            var codeStr = String(KC_DEFAULT_FF_KEYCODE);
+            if (!(codeStr in kcDefaultKeyMapper)) {
+                kcDefaultKeyMapper[codeStr] = FF_ACTION_NAME;
+                if (typeof Input !== "undefined" && Input.keyMapper && !Input.keyMapper[KC_DEFAULT_FF_KEYCODE]) {
+                    Input.keyMapper[KC_DEFAULT_FF_KEYCODE] = FF_ACTION_NAME;
+                }
+            }
+        }
+    }
 
     function kcCloneMapper(src) {
         var out = {};
@@ -906,18 +1091,20 @@
     }
 
     function kcSnapshotCurrentMapperAsDefaults(mergeOnly) {
-        if (typeof Input === "undefined" || !Input.keyMapper) return;
-        var keys = Object.keys(Input.keyMapper);
-        for (var k = 0; k < keys.length; k++) {
-            var code = String(keys[k]);
-            var action = Input.keyMapper[code];
-            if (action !== undefined && action !== null && action !== "") {
-                if (!mergeOnly || !(code in kcDefaultKeyMapper)) {
-                    kcDefaultKeyMapper[code] = String(action);
+        if (typeof Input !== "undefined" && Input.keyMapper) {
+            var keys = Object.keys(Input.keyMapper);
+            for (var k = 0; k < keys.length; k++) {
+                var code = String(keys[k]);
+                var action = Input.keyMapper[code];
+                if (action !== undefined && action !== null && action !== "") {
+                    if (!mergeOnly || !(code in kcDefaultKeyMapper)) {
+                        kcDefaultKeyMapper[code] = String(action);
+                    }
+                    kcAddKnownAction(String(action));
                 }
-                kcAddKnownAction(String(action));
             }
         }
+        kcEnsureFFAction(true);
         kcSortKnownActions();
     }
 
@@ -980,6 +1167,7 @@
                 kcHasCustomSave = true;
             }
         }
+        kcEnsureFFAction(false);
         kcSortKnownActions();
         return true;
     }
@@ -990,6 +1178,8 @@
         kcAppliedSavedMapper = null;
         kcRawKeyRemaps = {};
         kcApplyKeyMapper(kcDefaultKeyMapper);
+        kcEnsureFFAction(false);
+        kcSortKnownActions();
     }
 
     function kcGetActionDescription(action) {
@@ -1177,6 +1367,7 @@
             for (var k = 0; k < curKeys.length; k++) {
                 kcAddKnownAction(Input.keyMapper[curKeys[k]]);
             }
+            kcEnsureFFAction(false);
             kcSortKnownActions();
         }
     }
@@ -1267,7 +1458,11 @@
         exportBtn.addEventListener("click", function () {
             var jsonStr = JSON.stringify({
                 keyMapper: kcCloneMapper(typeof Input !== "undefined" ? Input.keyMapper : {}),
-                rawKeyRemaps: kcRawKeyRemaps
+                rawKeyRemaps: kcRawKeyRemaps,
+                fastForward: {
+                    speed: ffSpeed,
+                    showIndicator: !!ffShowIndicator
+                }
             }, null, 2);
             if (typeof window !== "undefined" && typeof window.prompt === "function") {
                 window.prompt("複製您的按鍵設定 JSON：", jsonStr);
@@ -1294,6 +1489,16 @@
                         if (fk > 0 && tk > 0) kcRawKeyRemaps[String(fk)] = tk;
                     }
                 }
+                if (parsed.fastForward && typeof parsed.fastForward === "object") {
+                    if (typeof parsed.fastForward.speed === "number" && !isNaN(parsed.fastForward.speed)) {
+                        ffSpeed = roundTo(clamp(parsed.fastForward.speed, 1, KC_MAX_FF_SPEED), 2);
+                    }
+                    if (typeof parsed.fastForward.showIndicator === "boolean") {
+                        ffShowIndicator = parsed.fastForward.showIndicator;
+                    }
+                    ffSaveConfig();
+                }
+                kcEnsureFFAction(false);
                 kcSaveConfig();
                 kcRenderPane();
                 playOkSe();
@@ -1345,10 +1550,178 @@
         }
 
         if (kcSubTab === "actions") {
+            // Dedicated Fast-Forward Key (FF_Key) Card
+            var ffCard = createEl("div", "utb-card utb-ff-card");
+            var ffHeader = createEl("div", "utb-ff-header");
+            ffHeader.appendChild(createEl("div", "utb-section-title", "\u26A1 自訂快進鍵 (FF_Key) — 長按全域加速"));
+            var ffSpeedValEl = createEl(
+                "span",
+                "utb-ff-speed-val",
+                ffSpeed <= 1 ? "1x（原速）" : ffFormatSpeed(ffSpeed)
+            );
+            ffHeader.appendChild(ffSpeedValEl);
+            ffCard.appendChild(ffHeader);
+
+            var ffNote = createEl(
+                "div",
+                "utb-muted-note",
+                "按住 FF_Key 立即加速遊戲（無視事件是否執行或場景切換中，自由走動、事件、轉場與戰鬥皆適用），放開立即恢復 1x。"
+            );
+            ffNote.style.marginBottom = "8px";
+            ffCard.appendChild(ffNote);
+
+            ffCard.appendChild(kcRenderActionRow(FF_ACTION_NAME, true));
+
+            // Speed presets + slider + numeric input
+            var ffSpeedBlock = createEl("div", "utb-ff-speed-block");
+            var ffPresetsRow = createEl("div", "utb-ff-presets");
+            ffPresetsRow.appendChild(createEl("span", "utb-ff-label", "加速倍率："));
+
+            var basePresets = [1.5, 2, 3, 4, 5, 8];
+            var ffPresets = [];
+            for (var fp = 0; fp < basePresets.length; fp++) {
+                if (basePresets[fp] <= KC_MAX_FF_SPEED) {
+                    ffPresets.push(basePresets[fp]);
+                }
+            }
+            if (KC_DEFAULT_FF_SPEED > 1 && ffPresets.indexOf(KC_DEFAULT_FF_SPEED) === -1) {
+                ffPresets.push(KC_DEFAULT_FF_SPEED);
+                ffPresets.sort(function (a, b) { return a - b; });
+            }
+
+            var ffSlider = createEl("input", "utb-slider");
+            ffSlider.type = "range";
+            ffSlider.min = "1";
+            ffSlider.max = String(KC_MAX_FF_SPEED);
+            ffSlider.step = "0.5";
+            ffSlider.value = String(ffSpeed);
+
+            var ffNumInput = createEl("input", "utb-input utb-ff-num");
+            ffNumInput.type = "number";
+            ffNumInput.min = "1";
+            ffNumInput.max = String(KC_MAX_FF_SPEED);
+            ffNumInput.step = "0.25";
+            ffNumInput.value = String(ffSpeed);
+
+            var ffPresetBtns = [];
+            function syncFfSpeedControls() {
+                ffSpeedValEl.textContent = ffSpeed <= 1 ? "1x（原速）" : ffFormatSpeed(ffSpeed);
+                ffSlider.value = String(ffSpeed);
+                if (typeof document === "undefined" || document.activeElement !== ffNumInput) {
+                    ffNumInput.value = String(ffSpeed);
+                }
+                for (var bi = 0; bi < ffPresetBtns.length; bi++) {
+                    var item = ffPresetBtns[bi];
+                    item.btn.className = "utb-btn utb-btn-mini" + (item.val === ffSpeed ? " utb-btn-primary" : "");
+                }
+            }
+
+            for (var pi = 0; pi < ffPresets.length; pi++) {
+                (function (presetVal) {
+                    var pBtn = createEl(
+                        "button",
+                        "utb-btn utb-btn-mini" + (presetVal === ffSpeed ? " utb-btn-primary" : ""),
+                        ffFormatSpeed(presetVal)
+                    );
+                    pBtn.type = "button";
+                    pBtn.addEventListener("click", function () {
+                        ffSetSpeed(presetVal, true);
+                        syncFfSpeedControls();
+                        playCursorSe();
+                        showToast("已將快進倍率設為 " + ffFormatSpeed(ffSpeed) + " 並自動保存。", 2200);
+                    });
+                    ffPresetBtns.push({ val: presetVal, btn: pBtn });
+                    ffPresetsRow.appendChild(pBtn);
+                })(ffPresets[pi]);
+            }
+            ffSpeedBlock.appendChild(ffPresetsRow);
+
+            var ffSliderRow = createEl("div", "utb-co-slider-wrap");
+            ffSliderRow.style.marginTop = "8px";
+            ffSlider.addEventListener("input", function () {
+                ffSetSpeed(Number(ffSlider.value), true);
+                syncFfSpeedControls();
+            });
+            ffSliderRow.appendChild(ffSlider);
+            ffSliderRow.appendChild(ffNumInput);
+
+            function applyFfNumInput() {
+                var raw = String(ffNumInput.value || "").trim();
+                var parsed = Number(raw);
+                if (!raw || isNaN(parsed)) {
+                    playBuzzerSe();
+                    ffNumInput.value = String(ffSpeed);
+                    showToast("請輸入有效的加速倍率（1 ～ " + KC_MAX_FF_SPEED + "）。", 2500, true);
+                    return;
+                }
+                ffSetSpeed(parsed, true);
+                ffNumInput.value = String(ffSpeed);
+                syncFfSpeedControls();
+                playOkSe();
+                showToast("已套用自訂快進倍率：" + ffFormatSpeed(ffSpeed) + "。", 2200);
+            }
+
+            ffNumInput.addEventListener("keydown", function (e) {
+                var keyC = e.keyCode || e.which || 0;
+                if (keyC === 13) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    applyFfNumInput();
+                }
+            });
+
+            var ffApplyBtn = createEl("button", "utb-btn utb-btn-primary utb-btn-mini", "套用");
+            ffApplyBtn.type = "button";
+            ffApplyBtn.addEventListener("click", applyFfNumInput);
+            ffSliderRow.appendChild(ffApplyBtn);
+            ffSpeedBlock.appendChild(ffSliderRow);
+
+            var ffFooterRow = createEl("div", "utb-co-actions");
+            ffFooterRow.style.marginTop = "8px";
+
+            var ffIndBtn = createEl(
+                "button",
+                "utb-btn utb-btn-mini" + (ffShowIndicator ? " utb-btn-active" : ""),
+                "角落顯示 \u23E9 倍率提示：" + (ffShowIndicator ? "開啟" : "關閉")
+            );
+            ffIndBtn.type = "button";
+            ffIndBtn.addEventListener("click", function () {
+                ffSetShowIndicator(!ffShowIndicator);
+                ffIndBtn.textContent = "角落顯示 \u23E9 倍率提示：" + (ffShowIndicator ? "開啟" : "關閉");
+                ffIndBtn.className = "utb-btn utb-btn-mini" + (ffShowIndicator ? " utb-btn-active" : "");
+                playCursorSe();
+            });
+
+            var ffResetBtn = createEl("button", "utb-btn utb-btn-mini", "重置倍率 (預設 " + ffFormatSpeed(KC_DEFAULT_FF_SPEED) + ")");
+            ffResetBtn.type = "button";
+            ffResetBtn.addEventListener("click", function () {
+                ffResetConfig();
+                syncFfSpeedControls();
+                ffIndBtn.textContent = "角落顯示 \u23E9 倍率提示：" + (ffShowIndicator ? "開啟" : "關閉");
+                ffIndBtn.className = "utb-btn utb-btn-mini" + (ffShowIndicator ? " utb-btn-active" : "");
+                playOkSe();
+                showToast("已還原快進倍率為預設 " + ffFormatSpeed(ffSpeed) + "。", 2200);
+            });
+
+            var ffBoundCodes = kcGetKeysForAction(FF_ACTION_NAME);
+            var ffBindHintText = ffBoundCodes.length > 0
+                ? ("已綁定：" + ffBoundCodes.map(function (c) { return "[" + keyName(c) + "]"; }).join(" / "))
+                : "尚未綁定按鍵，請點擊上方「+ 按鍵」設定";
+            var ffBindHintEl = createEl("span", "utb-bl-hint", ffBindHintText);
+            ffBindHintEl.style.marginLeft = "auto";
+
+            ffFooterRow.appendChild(ffIndBtn);
+            ffFooterRow.appendChild(ffResetBtn);
+            ffFooterRow.appendChild(ffBindHintEl);
+            ffSpeedBlock.appendChild(ffFooterRow);
+            ffCard.appendChild(ffSpeedBlock);
+            body.appendChild(ffCard);
+
             var customList = [];
             var builtinList = [];
             for (var idx = 0; idx < kcKnownActions.length; idx++) {
                 var act = kcKnownActions[idx];
+                if (act === FF_ACTION_NAME) continue;
                 if (kcIsBuiltinAction(act)) {
                     builtinList.push(act);
                 } else {
@@ -3473,6 +3846,23 @@
             "  display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600;",
             "}",
             ".utb-kc-add-bar { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid #262e40; }",
+            "/* Fast-Forward Key (FF_Key) */",
+            ".utb-ff-card { border-color: #36507d; background: #192133; margin-bottom: 14px; }",
+            ".utb-ff-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }",
+            ".utb-ff-header .utb-section-title { margin-bottom: 0; color: #93c5fd; }",
+            ".utb-ff-speed-val { font-size: 14px; font-weight: 700; color: #fde047; font-family: Consolas, monospace; }",
+            ".utb-ff-speed-block { margin-top: 8px; padding-top: 8px; border-top: 1px solid #29354d; }",
+            ".utb-ff-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }",
+            ".utb-ff-label { font-size: 12px; font-weight: 600; color: #c7d5ec; margin-right: 2px; }",
+            ".utb-ff-num { flex: 0 0 76px; width: 76px; padding: 4px 7px; font-size: 12px; text-align: center; }",
+            "#utb-ff-badge {",
+            "  position: fixed; top: 12px; right: 14px; z-index: 999985;",
+            "  background: rgba(16, 22, 34, 0.86); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.55);",
+            "  border-radius: 6px; padding: 4px 10px; font-size: 13px; font-weight: 700;",
+            "  font-family: Consolas, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft JhengHei', sans-serif;",
+            "  pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); display: none;",
+            "}",
+            "#utb-ff-badge.visible { display: block; }",
             "/* BackLog */",
             ".utb-bl-hint { font-size: 12px; color: #96a5bf; }",
             "#utb-bl-list {",
@@ -3726,6 +4116,7 @@
         if (!el) return;
 
         isToolboxOpen = true;
+        ffStopImmediate();
         kcCaptureState = null;
         blResetHeldScrollKeys();
         clearGameInputs();
@@ -3961,6 +4352,7 @@
     }
 
     function onWindowBlur() {
+        ffStopImmediate();
         blCancelTabHold();
         blResetHeldScrollKeys();
         if (shiftKeyDown) {
@@ -4025,6 +4417,78 @@
     //=========================================================================
     // 11. RPG Maker Engine Hooks (MV & MZ Compatible)
     //=========================================================================
+
+    // --- Key Config: Custom Fast-Forward Key (FF_Key) ---
+    if (ENABLE_KEYCONFIG) {
+        if (typeof SceneManager !== "undefined" && typeof SceneManager.updateScene === "function") {
+            var _utb_smUpdateScene = SceneManager.updateScene;
+            SceneManager.updateScene = function () {
+                if (!ffInTick && !ffShouldAccelerate()) {
+                    ffStopImmediate();
+                }
+                _utb_smUpdateScene.call(this);
+                if (ffInTick) return;
+
+                if (!ffShouldAccelerate()) {
+                    ffStopImmediate();
+                    return;
+                }
+
+                ffActive = true;
+                ffUpdateBadge(true);
+
+                ffAccumulator += Math.max(0, ffSpeed - 1);
+                var extraSteps = Math.floor(ffAccumulator);
+                ffAccumulator -= extraSteps;
+                if (extraSteps <= 0) return;
+
+                ffInTick = true;
+                var startMs = Date.now();
+                try {
+                    for (var step = 0; step < extraSteps; step++) {
+                        if (!this._scene || this._exiting) break;
+                        if (typeof this._scene.isReady === "function" && !this._scene.isReady()) break;
+                        if (!ffShouldAccelerate()) {
+                            ffStopImmediate();
+                            break;
+                        }
+                        if (typeof this.updateFrameCount === "function") {
+                            this.updateFrameCount();
+                        }
+                        if (typeof this.updateInputData === "function") {
+                            this.updateInputData();
+                        }
+                        if (typeof this.updateEffekseer === "function") {
+                            try {
+                                this.updateEffekseer();
+                            } catch (effErr) {}
+                        }
+                        if (typeof this.changeScene === "function") {
+                            this.changeScene();
+                        }
+                        if (!this._scene || this._exiting) break;
+                        _utb_smUpdateScene.call(this);
+                        if (Date.now() - startMs > 14) {
+                            ffAccumulator = 0;
+                            break;
+                        }
+                    }
+                } finally {
+                    ffInTick = false;
+                }
+            };
+        }
+
+        if (typeof Scene_Map !== "undefined" && Scene_Map.prototype && typeof Scene_Map.prototype.isFastForward === "function") {
+            var _utb_sceneMapIsFastForward = Scene_Map.prototype.isFastForward;
+            Scene_Map.prototype.isFastForward = function () {
+                if (ffShouldAccelerate()) {
+                    return false;
+                }
+                return _utb_sceneMapIsFastForward.call(this);
+            };
+        }
+    }
 
     // --- BackLog: Window_Message.startMessage ---
     if (ENABLE_BACKLOG && typeof Window_Message !== "undefined" && Window_Message.prototype && Window_Message.prototype.startMessage) {
@@ -4537,11 +5001,24 @@
 
     initUnifiedStore();
 
-    if (ENABLE_KEYCONFIG) kcLoadFromStore();
+    if (ENABLE_KEYCONFIG) {
+        kcLoadFromStore();
+        ffLoadFromStore();
+    }
     if (ENABLE_CAMERA) coLoadFromStore();
     if (ENABLE_SAVESLOTS) ssLoadFromStore();
 
     if (typeof window !== "undefined") {
+        var fastForwardApi = {
+            getActionName: function () { return FF_ACTION_NAME; },
+            getSpeed: function () { return ffSpeed; },
+            setSpeed: function (val) { return ffSetSpeed(val); },
+            resetSpeed: ffResetConfig,
+            isActive: function () { return ffActive; },
+            getShowIndicator: function () { return ffShowIndicator; },
+            setShowIndicator: ffSetShowIndicator
+        };
+
         var keyConfigApi = {
             open: function () { openToolbox("keyconfig"); },
             close: closeToolbox,
@@ -4549,7 +5026,8 @@
             reset: kcClearSavedConfig,
             applyWasdPreset: kcApplyWasdPreset,
             getDefaults: function () { return kcCloneMapper(kcDefaultKeyMapper); },
-            getConfigPath: getConfigFilePath
+            getConfigPath: getConfigFilePath,
+            fastForward: fastForwardApi
         };
 
         var backlogApi = {
@@ -4638,6 +5116,7 @@
             getConfigPath: getConfigFilePath,
             wasMigratedFromLegacy: function () { return storeMigratedFromLegacy; },
             keyConfig: keyConfigApi,
+            fastForward: fastForwardApi,
             backlog: backlogApi,
             cameraOffset: cameraOffsetApi,
             saveSlots: saveSlotsApi
